@@ -50,6 +50,177 @@ function Find-StashRefBySha {
     return $null
 }
 
+# Files whose local content exists nowhere in the upstream history: blobs the local commits since the merge base
+# wrote (a line-ending-only difference to the upstream tip does not count) and changed or unmerged work-tree files.
+# Untracked files count only where the upstream tip has the same path, because only those get overwritten.
+function Get-UniqueLocalFiles {
+    param ([string]$upstream)
+
+    $known = [System.Collections.Generic.HashSet[string]]::new()
+    foreach ($line in (git rev-list --objects $upstream)) { [void]$known.Add($line.Substring(0, 40)) }
+
+    # -z everywhere: without it git quotes non-ASCII paths as octal escapes, Test-Path misses them and a unique
+    # file would go unnoticed.
+    $previousEncoding = [Console]::OutputEncoding
+    [Console]::OutputEncoding = [Text.Encoding]::UTF8
+    try {
+        return Get-UniqueLocalFilesUtf8 $upstream $known
+    } finally {
+        [Console]::OutputEncoding = $previousEncoding
+    }
+}
+
+function Get-UniqueLocalFilesUtf8 {
+    param ([string]$upstream, [System.Collections.Generic.HashSet[string]]$known)
+
+    $base = git merge-base HEAD $upstream
+    $unique = @()
+    $raw = (git diff --raw -z --no-abbrev --no-renames $base HEAD | Out-String) -split "`0"
+    for ($i = 0; $i + 1 -lt $raw.Count; $i += 2) {
+        $blob = ($raw[$i] -split ' ')[3]
+        $path = $raw[$i + 1]
+        if ($blob -notmatch '^0+$' -and -not $known.Contains($blob)) {
+            $mine = (git cat-file -p "HEAD:$path" | Out-String) -replace "`r", ''
+            $theirs = (git cat-file -p "${upstream}:$path" 2>$null | Out-String) -replace "`r", ''
+            if ($mine -ne $theirs) { $unique += $path }
+        }
+    }
+    $upstreamPaths = [System.Collections.Generic.HashSet[string]]::new([string[]]@((git ls-tree -r -z --name-only $upstream | Out-String) -split "`0"))
+    $entries = (git status --porcelain -z -uall | Out-String) -split "`0"
+    for ($i = 0; $i -lt $entries.Count; $i++) {
+        $entry = $entries[$i]
+        if ($entry.Length -lt 4) { continue }
+        $path = $entry.Substring(3)
+        if ($entry[0] -eq 'R' -or $entry[0] -eq 'C') { $i++ }  # -z lists a rename's source as an extra entry
+        $relevant = -not $entry.StartsWith('??') -or $upstreamPaths.Contains($path)
+        # An unmerged file still holding conflict markers is merge output; its local side is HEAD's blob, checked above.
+        $unmerged = $entry.Substring(0, 2) -match 'U|AA|DD'
+        if ($unmerged -and (Test-Path -LiteralPath $path -PathType Leaf) -and (Select-String -LiteralPath $path -Pattern '^<<<<<<< ' -Quiet)) {
+            $relevant = $false
+        }
+        if ($relevant -and (Test-Path -LiteralPath $path -PathType Leaf) -and -not $known.Contains((git hash-object -- $path))) {
+            $unique += $path
+        }
+    }
+    return @($unique | Select-Object -Unique)
+}
+
+# Finishes the merge in progress as the upstream tip when the local side adds nothing upstream lacks (2026-10-23:
+# 26 _SpocWeb.Root repos sat in a conflicted merge for three weeks, every local blob already upstream). The result is
+# one merge commit (parents HEAD and upstream, tree = upstream); the work tree as it was, untracked files included,
+# is kept under refs/backup/merge-<date>. Returns $false, touching nothing, when unique local content exists.
+function Complete-SupersetMerge {
+    param ([string]$repoPath)
+
+    if (-not (Test-Path (Join-Path $repoPath ".git\MERGE_HEAD"))) {
+        return $false
+    }
+    $upstream = git rev-parse "@{u}"
+    $unique = Get-UniqueLocalFiles $upstream
+    if ($unique.Count -gt 0) {
+        Write-Host "Local content missing upstream in $repoPath, merge not finished automatically:" -ForegroundColor Red
+        $unique | Select-Object -First 20 | ForEach-Object { Write-Host "  $_" -ForegroundColor Red }
+        return $false
+    }
+
+    $head = git rev-parse HEAD
+    $mergeHead = git rev-parse MERGE_HEAD
+    $backupRef = "refs/backup/merge-$(Get-Date -Format 'yyyy-MM-dd')"
+    if (git rev-parse --verify --quiet $backupRef) {
+        $backupRef += "-$(Get-Date -Format 'HHmmss')"
+    }
+    $backupIndex = Join-Path $repoPath ".git\backup-index"
+    $env:GIT_INDEX_FILE = $backupIndex
+    try {
+        git read-tree $head
+        git add -A .
+        $backupTree = git write-tree
+    } finally {
+        Remove-Item Env:GIT_INDEX_FILE
+        Remove-Item -LiteralPath $backupIndex -ErrorAction SilentlyContinue
+    }
+    $backup = git commit-tree $backupTree -p $head -p $mergeHead -m "Work tree of the unfinished merge in $repoPath before Complete-SupersetMerge"
+    git update-ref $backupRef $backup
+
+    git merge --quit
+    git read-tree --reset -u $upstream
+    $message = "Finish the conflicted merge of the upstream: the local side held no content missing upstream, so the result is the upstream tree; the work tree before is kept in $backupRef"
+    $merge = git commit-tree "$upstream^{tree}" -p $head -p $upstream -m $message
+    git update-ref -m "Complete-SupersetMerge" HEAD $merge $head
+    git reset -q
+
+    if ((git diff --name-only $upstream HEAD) -or (git diff --name-only HEAD) -or (git diff --name-only --diff-filter=U)) {
+        Write-Host "Finishing the merge in $repoPath did not leave the upstream tree - check it; the work tree before is in $backupRef" -ForegroundColor Red
+        return $false
+    }
+    Write-Host "Finished the conflicted merge in $repoPath as the upstream (nothing local was missing upstream); work tree before kept in $backupRef" -ForegroundColor Yellow
+    return $true
+}
+
+# Re-applies the stash $stashRef after 'git stash apply' refused it because files it changes were written again
+# between the stash push and the apply (2026-12-11: Claude Code rewrote skills/synced/*/.last-complete-round during
+# the fetch, the whole apply aborted and three edited docs stayed in the stash). The newer work-tree content of those
+# files wins; the stash's other files go through git's own merge. Returns the files whose stashed content differs
+# from the newer one (empty: the stash holds nothing the work tree lacks and may be dropped), or $null when the stash
+# could not be applied this way; then the work tree is as before, or holds conflict markers that git reported.
+function Restore-StashAroundNewerFiles {
+    param ([string]$repoPath, [string]$stashRef)
+
+    $previousEncoding = [Console]::OutputEncoding
+    [Console]::OutputEncoding = [Text.Encoding]::UTF8
+    try {
+        # -z: without it git quotes non-ASCII paths as octal escapes (see Get-UniqueLocalFiles).
+        # Out-String ends with a line break; trimmed, or it becomes a last "path" both lists share.
+        $stashed = @((git diff --name-only -z "$stashRef^1" $stashRef | Out-String).TrimEnd("`r", "`n") -split "`0" | Where-Object { $_ })
+        $changed = @((git diff --name-only -z HEAD | Out-String).TrimEnd("`r", "`n") -split "`0" | Where-Object { $_ })
+    } finally {
+        [Console]::OutputEncoding = $previousEncoding
+    }
+    $newer = @($stashed | Where-Object { $changed -ccontains $_ })
+    if ($newer.Count -eq 0 -or (git diff --name-only --diff-filter=U)) {
+        return $null
+    }
+    $pathspecs = @($newer | ForEach-Object { ":(literal)$_" })
+
+    Write-Host "Stash apply in $repoPath refused: $($newer -join ', ') changed again after the stash push. Setting that newer content aside as a second stash and applying the stash again" -ForegroundColor Yellow
+    $countBefore = (git stash list).Count
+    git stash push --quiet -m "auto-script-stash-newer" -- @pathspecs
+    if ($LASTEXITCODE -ne 0 -or (git stash list).Count -le $countBefore) {
+        Write-Host "Could not set the newer content aside in $repoPath; the work tree is unchanged" -ForegroundColor Red
+        return $null
+    }
+    $newerRef = git rev-parse "stash@{0}"
+
+    git stash apply --quiet $stashRef
+    if ($LASTEXITCODE -ne 0) {
+        if (git diff --name-only --diff-filter=U) {
+            Write-Host "Stash apply in $repoPath still conflicts; the newer content of $($newer -join ', ') is kept as $(Find-StashRefBySha $newerRef) ($newerRef)" -ForegroundColor Red
+        } else {
+            git stash pop --quiet (Find-StashRefBySha $newerRef)
+            if ($LASTEXITCODE -ne 0) {
+                Write-Host "Stash apply in $repoPath refused again and the newer content could not be put back; it is kept as $(Find-StashRefBySha $newerRef) ($newerRef)" -ForegroundColor Red
+            }
+        }
+        return $null
+    }
+
+    # The second stash was taken against the current HEAD, so its tree holds exactly the newer work-tree content.
+    git restore --source=$newerRef --worktree -- @pathspecs
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "Could not restore the newer content of $($newer -join ', ') in $repoPath; it is kept as $(Find-StashRefBySha $newerRef) ($newerRef)" -ForegroundColor Red
+        return $null
+    }
+    git stash drop --quiet (Find-StashRefBySha $newerRef)
+
+    $differing = @($newer | Where-Object {
+        $stashedBlob = git rev-parse --verify --quiet "${stashRef}:$_"
+        $currentBlob = if (Test-Path -LiteralPath $_ -PathType Leaf) { git hash-object -- $_ } else { $null }
+        $stashedBlob -ne $currentBlob
+    })
+    Write-Host "Stash re-applied in $repoPath; kept the newer content of $($newer -join ', ')" -ForegroundColor Yellow
+    return ,[string[]]$differing
+}
+
 function Invoke-SafePull {
     param ([string]$repoPath)
 
@@ -68,6 +239,12 @@ function Invoke-SafePull {
     }
 
     $preExistingConflicts = git diff --name-only --diff-filter=U
+    if ($preExistingConflicts -or (Test-Path (Join-Path $repoPath ".git\MERGE_HEAD"))) {
+        git fetch
+        if (Complete-SupersetMerge $repoPath) {
+            $preExistingConflicts = $null
+        }
+    }
     if ($preExistingConflicts) {
         Write-Host "Unresolved merge conflicts already present in $repoPath - skipping pull. Resolve these manually first:" -ForegroundColor Red
         $preExistingConflicts | ForEach-Object { Write-Host "  $_" -ForegroundColor Red }
@@ -133,10 +310,13 @@ function Invoke-SafePull {
         Write-Host "Fast-forwarding"
         git merge --ff-only "@{u}"
     }
+    elseif ($remote -eq $base) {
+        Write-Host "Ahead of upstream; nothing to pull"
+    }
     else {
         Write-Host "Diverged; merging $repoPath" -ForegroundColor Yellow
         git merge "@{u}" --no-edit
-        if ($LASTEXITCODE -ne 0) {
+        if ($LASTEXITCODE -ne 0 -and -not (Complete-SupersetMerge $repoPath)) {
             Add-SafePullFailure $repoPath "Merge conflict - aborting merge, resolve manually"
             git merge --abort
         } else {
@@ -148,11 +328,20 @@ function Invoke-SafePull {
         Write-Host "Re-applying stash in $repoPath" -ForegroundColor Green
 
         git stash apply --quiet $stashRef
+        $applyFailed = $LASTEXITCODE -ne 0
+        $differing = $null
+        if ($applyFailed) {
+            $differing = Restore-StashAroundNewerFiles $repoPath $stashRef
+        }
 
-        if ($LASTEXITCODE -ne 0) {
+        if ($applyFailed -and $null -eq $differing) {
             $dropRef = Find-StashRefBySha $stashRef
-            # The conflict markers stay in the work tree; GitCommit.ps1 skips this repository until they are resolved.
+            # Conflict markers, if any, stay in the work tree and GitCommit.ps1 skips this repository until they are
+            # resolved; an apply git refused before merging ("would be overwritten") changed nothing.
             Add-SafePullFailure $repoPath "Conflict during stash apply - stash kept as $dropRef ($stashRef), resolve manually then run: git stash drop $dropRef"
+        } elseif ($differing.Count -gt 0) {
+            $dropRef = Find-StashRefBySha $stashRef
+            Add-SafePullFailure $repoPath "Stash re-applied except $($differing -join ', '), written again during the pull: the work tree keeps that newer content, the stashed version stays in $dropRef ($stashRef); compare them, then run: git stash drop $dropRef"
         } else {
             # 'git stash drop' only accepts a stash@{n} form, not a raw sha,
             # so resolve the commit we captured back to its current position.
